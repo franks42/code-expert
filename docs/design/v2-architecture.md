@@ -1,0 +1,225 @@
+# code-expert v2: a queryable code graph for Clojure, with effect (purity) propagation
+
+**Status:** Draft for review, v0.1 (2026-12-19)
+**Author:** Frank Siebenlist, drafted with Claude
+**Audience:** the author, Claude Code (the implementer), and other LLMs asked for a second opinion. This document is meant to stand on its own. Reviewers: see §12 for what kind of feedback is wanted.
+
+---
+
+## 1. Problem
+
+AI coding agents spend a large share of their turns and tokens just finding code: grepping, opening whole files, and guessing which `foo` a call refers to. For mainstream languages there are now code-graph tools that give agents structured answers instead, such as "who calls X" or "what does X depend on". Google's open-source SpannerCG (Dec 2026, MIT, derived from CodeGraph) is a recent example. Its vendor A/B claims up to 50% fewer tokens and 65% fewer tool calls.
+
+None of these tools support Clojure. Generic parsers like tree-sitter see Clojure as nested lists. `defn`, `ns` aliases, `defmethod`, protocols and macros that create vars all look like plain lists to them, so the semantic layer, which is the valuable part, is missing.
+
+Clojure has an unusually good foundation for building this ourselves:
+
+- **clj-kondo's analysis output.** It emits resolved var definitions and usages (including from-namespace, to-namespace, from-var and arity), namespace usages with aliases, locals, keywords and protocol implementations, all as EDN with row/column spans.
+- **Code is data.** Forms can be parsed with locations (edamame, rewrite-clj) and stored as values.
+- **Babashka + Datalog.** A fast-starting runtime with embedded Datalog (DataScript built in; Datalevin as a pod) makes a small, local, scriptable service cheap to build.
+
+## 2. Goals
+
+1. **G1. Structured code retrieval for agents.** Answer definition, source, caller, callee, namespace-dependency and impact questions about a Clojure codebase quickly, accurately and with few tokens, through a CLI and MCP.
+2. **G2. Effect (purity) analysis that propagates.** Classify each var by the side effects it can cause, directly or transitively through what it calls. Explain each classification with a "why" chain, and separate *known impure* from *unknown*.
+3. **G3. Always fresh.** The index follows file edits within about a second, so agents can trust it while they edit.
+4. **G4. Measurable benefit.** Every stage has success and kill criteria tested against a baseline: Claude Code with native file tools plus a REPL.
+5. **G5. A foundation for later stages.** The schema and graph should support form-level editing gated by evaluation, and possibly a database-native workflow (§10), without committing to either now.
+
+## 3. Non-goals (for stage 1)
+
+- No editing through the tool. Files and git stay the single source of truth.
+- No UI work beyond what's needed for debugging. The earlier Mermaid viewer in this repo can stay as it is.
+- No runtime tracing, REPL-state capture or "staleness of the live image" tracking. That was clj-surveyor's scope; see §4.
+- No macroexpansion engine. Macros are handled through clj-kondo configuration (`:lint-as`, hooks) and declared effect annotations.
+- No multi-user, server or cloud deployment. Everything is local: the service binds to 127.0.0.1 or uses stdio.
+
+## 4. Lessons from earlier attempts (same author, 2025)
+
+| Attempt | What it did | What went wrong / lesson |
+|---|---|---|
+| `scittle-nrepl-bb-dl-db` (Aug 2025) | bb nREPL + Datalevin pod + WebSocket↔nREPL bridge to a Scittle browser | Most of the effort went into transport plumbing, not the core idea. **Lesson: no transport or UI work before the core answers questions.** |
+| `clj-surveyor` (Oct 2025) | Runtime-first entity graph: JVM nREPL middleware, clj-kondo, DataScript, temporal/confidence/intent entities | The design grew to over 1,700 lines with a 12-month roadmap. Three LLM reviews each *added* scope. Phase 0 stalled while verifying the clj-kondo API. **Lesson: keep scope narrow; ask reviewers to cut, not add.** |
+| `code-expert` v1 (Nov 2025, this repo) | bb + Datalevin pod 0.9.27 + edamame; per-form purity heuristic; Mermaid call graph; web viewer | It worked end to end, but call edges were unresolved raw symbols (locals and `clojure.core` fns mixed in, aliases resolved by guesswork at display time). Purity was checked per form and never propagated. The MCP server task pointed at a namespace that doesn't exist. **Lesson: take resolution from clj-kondo instead of re-deriving it; propagate effects over the resolved graph; ship the agent interface first.** |
+
+## 5. Approach overview
+
+```
+ files (src/, test/, deps)          git = source of truth
+        │  watch / hash
+        ▼
+ ┌───────────────────────┐   per-file   ┌──────────────────────────┐
+ │ clj-kondo analysis    │──────────────│ edamame (locations, form │
+ │ (resolution, usages)  │              │ text, call-position walk)│
+ └──────────┬────────────┘              └────────────┬─────────────┘
+            └──────────────┬─────────────────────────┘
+                           ▼
+                ┌─────────────────────┐
+                │ normalizer → facts  │  file-scoped replace
+                └─────────┬───────────┘
+                          ▼
+                ┌─────────────────────┐     ┌───────────────────────┐
+                │ Datalog store       │◀────│ effect propagation    │
+                │ (DataScript or      │     │ (SCC fixpoint, in     │
+                │  Datalevin)         │────▶│  Clojure; derived)    │
+                └─────────┬───────────┘     └───────────────────────┘
+                          ▼
+         bb daemon (127.0.0.1 / stdio) ── CLI (EDN out) ── MCP adapter
+```
+
+A **long-running bb daemon** holds the database and watches files. A **thin bb-script CLI** returns EDN, and an **MCP adapter** exposes the same operations to agents. This copies a pattern the author already uses in `bb-nrepl-cli` and `bb-a2a-cli`.
+
+## 6. Data model (sketch, to be refined)
+
+Entities are keyed by stable identities so files can be re-indexed one at a time.
+
+**Namespace**
+- `:ns/name` (symbol, unique), `:ns/file`, `:ns/lang` (`:clj` / `:cljs` / `:cljc`), `:ns/doc`
+
+**Var** (one per definition; a `.cljc` file may produce one per `:lang`)
+- `:var/fqn` (symbol, unique), `:var/ns`, `:var/name`, `:var/file`, `:var/span` (`[row col end-row end-col]`)
+- `:var/defined-by` (`clojure.core/defn`, `defmacro`, `defmulti`, `defprotocol`, …), `:var/private?`, `:var/macro?`
+- `:var/arities` (fixed arities plus varargs minimum), `:var/doc`, `:var/source` (verbatim text, comments kept), `:var/hash`
+
+**Usage** (one per reference site)
+- `:usage/from-var` (ref, may be absent for top-level forms), `:usage/from-ns`, `:usage/to` (target FQN)
+- `:usage/kind`: `:call` | `:ref` (passed as a value) | `:defmethod` | `:protocol-impl`
+- `:usage/arity`, `:usage/file`, `:usage/span`
+
+**Top-level form** (non-def forms at file root: `(comment …)`, `(do …)`, side-effecting calls)
+- `:form/ns`, `:form/index` (order in the file), `:form/span`, `:form/source`, `:form/kind`
+
+**Effects** (derived, see §7)
+- `:var/effects-local` (set of effect keywords), `:var/effects` (transitive set)
+- `:var/effect-why` (for each effect, a witness: a primitive symbol or a callee FQN), `:var/effect-source` (`:inferred` | `:declared`)
+
+**File**
+- `:file/path`, `:file/hash`, `:file/indexed-at`. Re-indexing a file retracts every fact that came from it and asserts the new ones.
+
+Open question O1: should usages be entities, or only `:var/calls` / `:var/refs` edges? Entities cost more storage but answer "show me the call sites with line numbers", which agents want for edits.
+
+## 7. Effect (purity) analysis
+
+### 7.1 Why it matters here
+
+- **Agent safety.** Pure functions can be evaluated in a REPL without approval, which helps agents explore. Impure ones need care.
+- **Refactoring and impact.** Moving, reordering, memoizing or caching are safe for pure code.
+- **Testing.** Pure functions are the natural targets for generated property tests.
+- **Later stages.** With evaluation-gated edits (§10), purity decides what a validation load is allowed to run.
+
+### 7.2 Effects are a set, not a flag
+
+Binary pure/impure doesn't hold up in real code. Each var gets a set of effect keywords:
+
+| Effect | Examples (seed table, extensible) |
+|---|---|
+| `:io/fs` | `slurp`, `spit`, `clojure.java.io/*`, `babashka.fs` writes |
+| `:io/net` | http clients, sockets |
+| `:io/process` | `babashka.process/*`, `clojure.java.shell/sh` |
+| `:io/console` | `println`, `print`, `prn`, `printf`, `flush`, `newline` |
+| `:io/log` | `clojure.tools.logging/*`, `taoensso.timbre/*`, `taoensso.trove/*`, telemetry |
+| `:state/write` | `swap!`, `reset!`, `compare-and-set!`, `vreset!`, `vswap!`, `alter`, `ref-set`, `commute`, `send`, `alter-var-root`, `set!` |
+| `:state/read` | `deref`/`@` of an atom, ref or volatile (makes the result depend on time) |
+| `:state/define` | `intern`, runtime `def`, `create-ns`, `remove-ns` |
+| `:nondet` | `rand`, `rand-int`, `rand-nth`, `shuffle`, `random-uuid`, `System/currentTimeMillis`, `System/nanoTime`, `java.time` "now" |
+| `:concurrency` | `future`, `thread`, `pmap`, `promise`/`deliver`, `core.async` puts/takes |
+| `:eval` | `eval`, `load-string`, `load-file`, runtime `require` / `requiring-resolve` |
+| `:unknown/java` | Java interop not on the allow-list (`Math/*` and `String` methods are allowed) |
+| `:unknown/external` | a call into a library var with no analysis and no seed entry |
+| `:unknown/param` | the function calls one of its own parameters or locals (higher-order) |
+| `:unknown/dispatch` | a multimethod or protocol call where not all implementations are known |
+
+**Derived views:** `:pure` = empty set. `:pure-modulo-logging` = only `:io/log` (and optionally `:io/console`). `:deterministic` = no `:state/read`, `:nondet` or I/O. `:unknown` = only `:unknown/*` effects. Views are queries, not stored labels.
+
+### 7.3 Local effects
+
+For each var:
+
+- **Calls to seed primitives.** Each one adds its effect.
+- **Calls or references to other vars.** These become graph edges, resolved by propagation (§7.4).
+- **Calls in call position on a local or parameter.** These add `:unknown/param`. They're detected by walking the form with locations, because clj-kondo's usage data doesn't mark call position for locals. (Verify this in Spike S2.)
+- **Interop.** Instance and static calls not on the allow-list add `:unknown/java`.
+- **Top-level non-def forms** are not vars. They're reported separately as load-time effects of their namespace.
+
+### 7.4 Propagation
+
+1. Build a directed graph over vars. The edges are `:call` **and** `:ref` usages. Treating a reference as possible use over-approximates (a function stored in a map may never run), but it's sound for higher-order core functions like `(map f xs)`.
+2. Compute strongly connected components (Tarjan) so that recursion and mutual recursion collapse into one node.
+3. Process SCCs in reverse topological order: `effects(scc) = ⋃ local(v ∈ scc) ∪ ⋃ effects(callee scc)`.
+4. For each var and effect, record one **witness**: either the primitive that introduced it, or the callee it came through. Following witnesses gives a "why" chain, such as `my.app/save-user → my.app.db/insert! → next.jdbc/execute!` (`:io/net`).
+5. **Multimethods and protocols:** a call site joins the effects of every known implementation. If implementations could exist outside the analyzed code, add `:unknown/dispatch`.
+6. **External libraries:** use the seed table entry if there is one. Otherwise use clj-kondo analysis of dependency jars if enabled (O4). Otherwise add `:unknown/external`.
+7. **Declared effects win.** `^{:effects #{}}` metadata on a var, or an `effects.edn` override file, replaces the inferred local set and is marked `:declared`. This lets a human say "observationally pure" (for example, local transients or a memo cache) and handles library macros.
+
+Recomputing the whole fixpoint after every file change is fine. A few thousand vars take milliseconds, and full recompute is simpler and less bug-prone than incremental updates.
+
+### 7.5 Known weaknesses (stated so reviewers can attack them)
+
+- **False "pure" is the dangerous error.** Sources: interop missing from the deny-list; effects hidden inside macros clj-kondo can't see through; `binding` of dynamic vars; reflection; `eval`'d strings.
+- **Over-approximation makes things look less pure than they are.** References that are never called, and local atoms that never escape.
+- **Laziness.** `(map println xs)` only has an effect once realized. We ignore this and report the potential effect.
+- **Exceptions** are not treated as effects (configurable later).
+- **`.cljc` with reader conditionals** can have different effects per platform, so effects are computed per `:lang`.
+
+## 8. Agent interface (MCP tools / CLI subcommands)
+
+All outputs are compact EDN or JSON with hard size limits. They report counts ("47 callers, showing 20") and accept `:limit` and `:offset`.
+
+| Tool | Input | Output |
+|---|---|---|
+| `def` | FQN or unqualified name (+ ns context) | location, arities, doc, effect summary, `:source` optional |
+| `source` | FQN | verbatim source of the form |
+| `callers` / `callees` | FQN, depth (default 1) | FQNs with file:line, grouped by ns |
+| `impact` | FQN | transitive callers by ns, including the tests that reach it |
+| `ns` | ns name | ns doc, requires and aliases, public vars with one-line docs and effect views |
+| `ns-deps` | ns name, direction | namespace dependency edges |
+| `effects` | FQN | effect set, view labels, why-chain per effect, inferred vs declared |
+| `find` | text | name and docstring search (substring or full-text) |
+| `unused` | ns prefix | vars with no usages (excluding entry points and tests) |
+| `q` | Datalog query | escape hatch, read-only |
+
+Name resolution must accept what agents actually type: an unqualified name inside a namespace context, an alias-qualified name (`str/join`), or a full FQN.
+
+## 9. Success criteria (stage 1)
+
+Proposed targets. **These are exactly what should be revisited in review.**
+
+| # | Criterion | How measured | Proposed target |
+|---|---|---|---|
+| S1 | Caller accuracy | 50 random vars across 3 repos, compared with clojure-lsp references | recall ≥ 98%, precision ≥ 98% |
+| S2 | Freshness | save a file, then query | index updated ≤ 1 s for a typical file |
+| S3 | Cold index | full index of the author's largest bb repo | ≤ 15 s (measure first, then set) |
+| S4 | Purity soundness | hand-labeled set of ~100 vars | false-pure ≤ 2%; `:unknown` ≤ 20% |
+| S5 | Agent benefit | fixed task set (10–15 tasks across 3 repos), Claude Code with vs without the tools, 3 runs each | ≥ 25% fewer tokens **and** no drop in task success |
+| S6 | Tool ergonomics | transcript review | the agent picks the tools unprompted (via CLAUDE.md guidance) in ≥ 80% of relevant moments |
+
+**Kill / rethink criteria:** if S5 shows less than 10% savings with no quality gain, stop at "useful CLI for humans" and don't build later stages on it. That result is still worth having: it would say that for compact Clojure codebases, grep plus a REPL is already close to optimal. If S4 can't get false-pure under 5%, demote purity from "safe to eval" to "advisory hint".
+
+## 10. Later stages (context only, not designed here)
+
+- **Stage 2: form-level edits, written through to files.** Agents replace or insert whole top-level forms by FQN. The proposed namespace is loaded in a fresh SCI context (and optionally tests are run). On success, the form is written back into the file with rewrite-clj (formatting and comments kept) and the change is recorded with per-form history. Files stay the source of truth.
+- **Stage 3: database as source of truth, files exported.** This happens only if stage 2 shows a clear, measured win that is blocked by the file round-trip. The most likely case is small local models, where checked, atomic form transactions make up for a sloppier editor.
+
+Stage 1's schema choices that keep these doors open: stable var identity, verbatim `:var/source` with spans, ordered top-level forms, and per-file provenance.
+
+## 11. Open questions
+
+- **O1.** Usages as entities versus plain edges (see §6).
+- **O2. Store choice.** The index is fully derived and rebuildable in seconds. Is in-memory DataScript inside the daemon (built into bb, no pod, snapshot to disk for fast restart) enough for stage 1? Datalevin brings durability, full-text search and history, which matter in stage 2. Its bb pod has historically lagged JVM releases (v1 pinned 0.9.27 for pod compatibility), so the current pod status needs checking. The current leaning is to put DataScript behind a small store protocol and switch to Datalevin when stage 2 needs it.
+- **O3. clj-kondo invocation.** Use the pod (`pod.borkdude.clj-kondo`) or shell out to the binary with EDN output? This affects incremental speed and the use of the cache.
+- **O4. Dependencies.** Analyze dependency jars (clj-kondo `--dependencies` with cache) to cut `:unknown/external`, or keep a curated seed table? Possibly both.
+- **O5. `.cljc` and ClojureScript.** Per-`:lang` var entities, or one entity with per-lang attributes?
+- **O6. Pure-function auto-eval.** Should agents be allowed to evaluate `:pure` functions without approval? That depends on S4 results and on the effect lattice being right.
+- **O7. Recursive queries.** Use Datalog recursive rules for transitive callers, or precompute closures in Clojure? Datalog rules are more elegant; Clojure is more predictable for performance.
+
+## 12. Instructions for reviewers (other LLMs)
+
+Please be critical. In particular:
+
+1. **Cut scope.** What in stage 1 is unnecessary for G1–G4? Earlier reviews of a sibling design only added features, and that project stalled.
+2. **Attack the effect analysis (§7).** Where will it say "pure" when the function isn't? What Clojure idioms break the propagation rules? Is the effect vocabulary right?
+3. **Challenge the success criteria (§9).** Are the targets meaningful, measurable and set at the right level? Is the A/B design (S5) sound, and what would confound it?
+4. **Name prior art** for Clojure specifically that this duplicates (clojure-lsp features, existing MCP servers, purity analyzers) and say what it would take to build on it instead.
+5. **Answer the open questions (§11)** where you have a grounded opinion. Say how confident you are and why.
+
+Please don't propose UI, cloud deployment or multi-user features.
