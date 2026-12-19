@@ -54,7 +54,7 @@ Save one trimmed sample of the EDN output per key in `docs/design/samples/`.
 | M1 | Indexer: clj-kondo + edamame → normalized facts → store (Datalevin; content-addressed file versions keyed by git blob SHA + snapshots, per design §6.1) | full index of the 3 repos without errors; spot-check 10 vars |
 | M2 | Query core + CLI: `def`, `source`, `callers`, `callees`, `ns`, `ns-deps`, `find`, `q` | S1 accuracy check against clojure-lsp references on 50 random vars |
 | M3 | Effects: local effects, propagation, witnesses, `effects.edn` overrides, `effects` + `impact` commands | S4 labeled set (Frank labels about 100 vars; build a small labeling helper that prints var + source + inferred effects) |
-| M4 | Daemon + file watching (worktree snapshot) + `index-commit <sha>` for commit snapshots + `diff <snap-a> <snap-b>` query + + per-file re-index (retract by file, re-assert, recompute effects) | S2 ≤ 1 s; survives branch switches (many files changing at once) |
+| M4 | Daemon + file watching (worktree snapshot) + `index-commit <sha>` for commit snapshots + `diff <snap-a> <snap-b>` query + per-file re-index (retract by file, re-assert, recompute effects) | S2 ≤ 1 s; survives branch switches (many files changing at once) |
 | M5 | MCP adapter (stdio) + CLAUDE.md snippet telling agents when to use the tools | the tools work from Claude Code; output size limits respected |
 | M6 | A/B evaluation (S5, S6) on the approved task set | a results table in `v2-notes.md`; go/kill recommendation against design §9 |
 
