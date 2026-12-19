@@ -1,6 +1,6 @@
 # code-expert v2: a queryable code graph for Clojure, with effect (purity) propagation
 
-**Status:** Draft for review, v0.2 (2026-12-19). v0.2: Datalevin only (DataScript isn't available in stock bb), multi-version snapshots, concurrency model.
+**Status:** Draft for review, v0.3 (2026-12-19). v0.3: dependencies as immutable library snapshots indexed on demand; one bb daemon owns the database (the 2025 architecture). v0.2: Datalevin only (DataScript isn't available in stock bb), multi-version snapshots, concurrency model.
 **Author:** Frank Siebenlist, drafted with Claude
 **Audience:** the author, Claude Code (the implementer), and other LLMs asked for a second opinion. This document is meant to stand on its own. Reviewers: see §12 for what kind of feedback is wanted.
 
@@ -108,6 +108,14 @@ Git already gives every file content a hash (the blob SHA), and that's the dedup
 - **Retention:** keep tagged releases, `main`'s last N commits and live worktrees. Garbage-collect file versions that no snapshot references anymore.
 - **Caveat:** clj-kondo resolves a file partly from knowledge of other namespaces (for example `:refer :all`, arity checks across namespaces). Facts that need that context are snapshot-level, not file-version-level. Spike S0.2 should list which ones these are.
 
+**Dependencies are library snapshots, indexed on demand.**
+- A dependency is identified by its coordinates and version: Maven `group/artifact@version` (plus the jar's SHA-256 as a guard), or a git dep's URL and SHA. Analysis covers the sources jar or the git tree.
+- A library snapshot is **immutable**, like a commit snapshot. Once indexed, every project that uses that version reuses it.
+- **Project snapshot = its own files + a set of library snapshots** (from the resolved classpath: `clojure -Spath` / `bb print-deps`).
+- When a project snapshot is indexed, each dependency already in the database is just linked. Missing ones are queued for analysis. Until a library is done, edges into it resolve to `:unknown/external` with a `:pending` status, so queries never block on indexing.
+- **Forward edges only, no stored back-pointers.** Usages live in the unit that contains the call site (a file version or a library snapshot), pointing at a target FQN. "Who uses X" is a query over the `:usage/to` index, scoped to a snapshot. So adding or changing a project never rewrites anything inside a library or another project. This avoids both write contention and cache invalidation.
+- **The one cross-unit derived fact is propagated effects.** A library var's transitive effects depend on the versions of *its* dependencies, and those are chosen by the consuming project's resolution. So propagated effects are cached under a key made from the hash of the dependency closure (the lib plus resolved dep versions), and shared between projects that resolve the same closure.
+
 ### 6.2 Concurrency: many readers, one writer per snapshot
 
 LMDB (and therefore Datalevin) serializes writes: one write transaction at a time, while readers run concurrently, each on its own consistent snapshot. That fits a design where:
@@ -115,9 +123,11 @@ LMDB (and therefore Datalevin) serializes writes: one write transaction at a tim
 - **Agents never write the graph directly in stage 1.** They change files and commits, and the indexer derives the facts. Two agents can't produce conflicting graph writes, because they don't produce graph writes at all.
 - **Writers:** one indexer process per repo owns all writes. It updates the worktree snapshot(s) it watches and adds commit snapshots.
 - **Readers:** any number of agents, through the CLI/MCP (and the read-only `q` escape hatch).
-- **Deployment choice (spike S0.1 decides):**
-  - **(A) `dtlv serv` on 127.0.0.1.** The indexer connects as a user with an `alter` role and agents as `view`-only users, so read-only is enforced by the database's RBAC, not by convention. Clients see changes immediately. Cost: running a server process plus managing credentials.
-  - **(B) The daemon embeds the pod and is the database's only client.** Agents go through the daemon. It's simpler, but the daemon becomes the read bottleneck and the only place read-only is enforced.
+- **Deployment: one bb daemon owns the database.** This is the 2025 architecture (`scittle-nrepl-bb-dl-db`): a long-running bb process loads the Datalevin pod (a separate native process, spoken to over stdin/stdout) and holds the only connection. Every agent, CLI call and MCP request goes through the daemon. The daemon:
+  - serializes writes in one queue and runs on-demand dependency indexing jobs, de-duplicating them so two agents asking for the same library at the same moment trigger one analysis
+  - enforces read-only for agents in its API (no write operations exposed in stage 1)
+  - listens on a **Unix domain socket** (access controlled by file permissions, no port) and/or 127.0.0.1. The MCP adapter is a thin stdio shim to it.
+  - Open risk: whether the pod handles concurrent requests or serializes them. If reads become a bottleneck, the fallback is `dtlv serv` on 127.0.0.1, with the daemon as the only `alter` user and agents as `view` users through RBAC.
   - **Not:** several independent processes opening the same database files in embedded mode. LMDB itself allows multi-process access, but Datalevin keeps per-connection state in process memory (caches, entity-id counters), and two writing processes could step on each other. Until the Datalevin docs or a test say otherwise, treat this as unsafe.
 - **Stage 2 writes by agents** (form edits, effect overrides, notes) use **optimistic concurrency**. Each write carries the content hash of the version it was based on. Inside `with-transaction`, the writer re-reads the current hash and aborts if it changed, and the agent then re-reads and retries. LMDB's single writer rules out corruption; this rules out lost updates.
 
@@ -230,7 +240,7 @@ Stage 1's schema choices that keep these doors open: stable var identity, verbat
 ## 11. Open questions
 
 - **O1.** Usages as entities versus plain edges (see §6).
-- **O2. Datalevin deployment.** Server (A) or daemon-embedded pod (B), see §6.2. This depends on: whether the current pod can connect to a `dtlv://` server, whether `dtlv serv` can bind to 127.0.0.1 only, and how the pod handles concurrent requests. Datalevin doesn't keep transaction history or as-of views as far as we know, which is why versions are modeled explicitly in §6.1 (verify this).
+- **O2. Datalevin deployment.** Leaning: the daemon owns the pod (§6.2). This needs re-checking if the pod serializes requests badly; the fallback is `dtlv serv` (needs a 127.0.0.1 bind and the pod or another client able to connect to `dtlv://`). Datalevin doesn't keep transaction history or as-of views as far as we know, which is why versions are modeled explicitly in §6.1 (verify this).
 - **O3. clj-kondo invocation.** Use the pod (`pod.borkdude.clj-kondo`) or shell out to the binary with EDN output? This affects incremental speed and the use of the cache.
 - **O4. Dependencies.** Analyze dependency jars (clj-kondo `--dependencies` with cache) to cut `:unknown/external`, or keep a curated seed table? Possibly both.
 - **O5. `.cljc` and ClojureScript.** Per-`:lang` var entities, or one entity with per-lang attributes?

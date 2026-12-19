@@ -21,7 +21,7 @@
 
 ## Stage 0: spikes (each ≤ ½ day; report results, don't polish)
 
-**S0.1 Datalevin setup and concurrency.** v1 pinned pod 0.9.27; Datalevin itself is at 0.10.x and pod releases have lagged. Find out:
+**S0.1 Datalevin setup and concurrency.** v1 pinned pod 0.9.27 (the 2025 server used 0.9.22). Datalevin 1.2.x was reportedly out by Nov 2026, and pod releases have lagged. Find out:
 - the newest version that loads as a bb pod (registry `'huahaiy/datalevin "<ver>"`, or a local `dtlv` binary with `(pods/load-pod "dtlv")`), and whether full-text search works through it
 - whether `dtlv serv` can bind to **127.0.0.1 only** (if it can't, report it; don't expose it on 0.0.0.0)
 - whether the pod can `get-conn` a `dtlv://user:pass@localhost/db` URI against a local server, and whether RBAC view-only users can query but not transact
@@ -29,7 +29,7 @@
 - transact/query timings at about 50k and about 500k datoms (several snapshots' worth)
 - whether `with-transaction` works through the pod against a server (needed for the optimistic-concurrency check in design §6.2)
 
-This answers design O2 (server A vs daemon-embedded B).
+Priority: confirm the daemon-owns-the-pod setup (design §6.2): pod request concurrency, latency under 3 parallel CLI clients, and a Unix-socket transport from bb. `dtlv serv` is only the fallback.
 
 **S0.2 clj-kondo analysis inventory.** Run analysis with everything enabled on the three test repos, using both the pod and the binary with `--config '{:analysis {...all...} :output {:format :edn}}'`. Record:
 - which keys are present (`:var-definitions`, `:var-usages`, `:namespace-definitions`, `:namespace-usages`, `:locals`, `:local-usages`, `:protocol-impls`, `:java-class-usages`, `:instance-invocations`, `:keywords`, …) and their fields, especially `:from-var`, `:arity`, `:defmethod`, `:lang`, and how non-call references look compared with calls
@@ -55,6 +55,7 @@ Save one trimmed sample of the EDN output per key in `docs/design/samples/`.
 | M2 | Query core + CLI: `def`, `source`, `callers`, `callees`, `ns`, `ns-deps`, `find`, `q` | S1 accuracy check against clojure-lsp references on 50 random vars |
 | M3 | Effects: local effects, propagation, witnesses, `effects.edn` overrides, `effects` + `impact` commands | S4 labeled set (Frank labels about 100 vars; build a small labeling helper that prints var + source + inferred effects) |
 | M4 | Daemon + file watching (worktree snapshot) + `index-commit <sha>` for commit snapshots + `diff <snap-a> <snap-b>` query + per-file re-index (retract by file, re-assert, recompute effects) | S2 ≤ 1 s; survives branch switches (many files changing at once) |
+| M4b | Dependency library snapshots: resolve classpath, link already-indexed libs, queue and de-duplicate missing ones, `:pending` status (design §6.1) | a second project sharing deps indexes in a fraction of the first one's time |
 | M5 | MCP adapter (stdio) + CLAUDE.md snippet telling agents when to use the tools | the tools work from Claude Code; output size limits respected |
 | M6 | A/B evaluation (S5, S6) on the approved task set | a results table in `v2-notes.md`; go/kill recommendation against design §9 |
 
