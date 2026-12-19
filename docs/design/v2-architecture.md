@@ -1,6 +1,6 @@
 # code-expert v2: a queryable code graph for Clojure, with effect (purity) propagation
 
-**Status:** Draft for review, v0.1 (2026-12-19)
+**Status:** Draft for review, v0.2 (2026-12-19). v0.2: Datalevin only (DataScript isn't available in stock bb), multi-version snapshots, concurrency model.
 **Author:** Frank Siebenlist, drafted with Claude
 **Audience:** the author, Claude Code (the implementer), and other LLMs asked for a second opinion. This document is meant to stand on its own. Reviewers: see §12 for what kind of feedback is wanted.
 
@@ -16,7 +16,7 @@ Clojure has an unusually good foundation for building this ourselves:
 
 - **clj-kondo's analysis output.** It emits resolved var definitions and usages (including from-namespace, to-namespace, from-var and arity), namespace usages with aliases, locals, keywords and protocol implementations, all as EDN with row/column spans.
 - **Code is data.** Forms can be parsed with locations (edamame, rewrite-clj) and stored as values.
-- **Babashka + Datalog.** A fast-starting runtime with embedded Datalog (DataScript built in; Datalevin as a pod) makes a small, local, scriptable service cheap to build.
+- **Babashka + Datalog.** A fast-starting runtime plus Datalevin (an LMDB-backed Datalog database, usable from bb as a pod or as a local server) makes a small, local, scriptable service cheap to build.
 
 ## 2. Goals
 
@@ -24,7 +24,8 @@ Clojure has an unusually good foundation for building this ourselves:
 2. **G2. Effect (purity) analysis that propagates.** Classify each var by the side effects it can cause, directly or transitively through what it calls. Explain each classification with a "why" chain, and separate *known impure* from *unknown*.
 3. **G3. Always fresh.** The index follows file edits within about a second, so agents can trust it while they edit.
 4. **G4. Measurable benefit.** Every stage has success and kill criteria tested against a baseline: Claude Code with native file tools plus a REPL.
-5. **G5. A foundation for later stages.** The schema and graph should support form-level editing gated by evaluation, and possibly a database-native workflow (§10), without committing to either now.
+5. **G5. Persistent and multi-version.** The graph is stored durably and keeps several versions of a repo side by side (commits, tags, the dirty working tree), so agents can ask "what changed between v1.2 and HEAD" or query an older release without re-indexing.
+6. **G6. A foundation for later stages.** The schema and graph should support form-level editing gated by evaluation, and possibly a database-native workflow (§10), without committing to either now.
 
 ## 3. Non-goals (for stage 1)
 
@@ -60,8 +61,8 @@ Clojure has an unusually good foundation for building this ourselves:
                           ▼
                 ┌─────────────────────┐     ┌───────────────────────┐
                 │ Datalog store       │◀────│ effect propagation    │
-                │ (DataScript or      │     │ (SCC fixpoint, in     │
-                │  Datalevin)         │────▶│  Clojure; derived)    │
+                │ Datalevin (dtlv)    │     │ (SCC fixpoint, in     │
+                │ one writer          │────▶│  Clojure; derived)    │
                 └─────────┬───────────┘     └───────────────────────┘
                           ▼
          bb daemon (127.0.0.1 / stdio) ── CLI (EDN out) ── MCP adapter
@@ -89,12 +90,36 @@ Entities are keyed by stable identities so files can be re-indexed one at a time
 **Top-level form** (non-def forms at file root: `(comment …)`, `(do …)`, side-effecting calls)
 - `:form/ns`, `:form/index` (order in the file), `:form/span`, `:form/source`, `:form/kind`
 
-**Effects** (derived, see §7)
+**Effects** (derived per snapshot, see §7)
 - `:var/effects-local` (set of effect keywords), `:var/effects` (transitive set)
 - `:var/effect-why` (for each effect, a witness: a primitive symbol or a callee FQN), `:var/effect-source` (`:inferred` | `:declared`)
 
 **File**
 - `:file/path`, `:file/hash`, `:file/indexed-at`. Re-indexing a file retracts every fact that came from it and asserts the new ones.
+
+### 6.1 Versions: snapshots over content-addressed file versions
+
+Git already gives every file content a hash (the blob SHA), and that's the dedupe key:
+
+- **File version** (`:fv/blob`, unique: the git blob SHA, or `git hash-object` output for dirty files). This holds everything derived from that file's content alone: namespace, vars, usages, top-level forms, local effects. Indexing a new commit only analyzes blobs not seen before (`git ls-tree -r <commit>` → path → blob). Most commits touch a few files, so most analysis is reused.
+- **Snapshot** (`:snap/repo`, `:snap/id` = commit SHA or `worktree:<path>`, `:snap/kind` `:commit` | `:worktree`, `:snap/parent`, `:snap/indexed-at`). It has entries `{path → file version}`.
+- **Snapshot-level derived facts** depend on the whole graph, mainly the propagated effects and the resolved cross-file call edges. They're stored per snapshot, or computed on demand and cached for HEAD plus pinned snapshots.
+- **Commit snapshots are immutable once written.** Only `:worktree` snapshots change, and each has exactly one owner (the indexer watching that worktree).
+- **Retention:** keep tagged releases, `main`'s last N commits and live worktrees. Garbage-collect file versions that no snapshot references anymore.
+- **Caveat:** clj-kondo resolves a file partly from knowledge of other namespaces (for example `:refer :all`, arity checks across namespaces). Facts that need that context are snapshot-level, not file-version-level. Spike S0.2 should list which ones these are.
+
+### 6.2 Concurrency: many readers, one writer per snapshot
+
+LMDB (and therefore Datalevin) serializes writes: one write transaction at a time, while readers run concurrently, each on its own consistent snapshot. That fits a design where:
+
+- **Agents never write the graph directly in stage 1.** They change files and commits, and the indexer derives the facts. Two agents can't produce conflicting graph writes, because they don't produce graph writes at all.
+- **Writers:** one indexer process per repo owns all writes. It updates the worktree snapshot(s) it watches and adds commit snapshots.
+- **Readers:** any number of agents, through the CLI/MCP (and the read-only `q` escape hatch).
+- **Deployment choice (spike S0.1 decides):**
+  - **(A) `dtlv serv` on 127.0.0.1.** The indexer connects as a user with an `alter` role and agents as `view`-only users, so read-only is enforced by the database's RBAC, not by convention. Clients see changes immediately. Cost: running a server process plus managing credentials.
+  - **(B) The daemon embeds the pod and is the database's only client.** Agents go through the daemon. It's simpler, but the daemon becomes the read bottleneck and the only place read-only is enforced.
+  - **Not:** several independent processes opening the same database files in embedded mode. LMDB itself allows multi-process access, but Datalevin keeps per-connection state in process memory (caches, entity-id counters), and two writing processes could step on each other. Until the Datalevin docs or a test say otherwise, treat this as unsafe.
+- **Stage 2 writes by agents** (form edits, effect overrides, notes) use **optimistic concurrency**. Each write carries the content hash of the version it was based on. Inside `with-transaction`, the writer re-reads the current hash and aborts if it changed, and the agent then re-reads and retries. LMDB's single writer rules out corruption; this rules out lost updates.
 
 Open question O1: should usages be entities, or only `:var/calls` / `:var/refs` edges? Entities cost more storage but answer "show me the call sites with line numbers", which agents want for edits.
 
@@ -205,7 +230,7 @@ Stage 1's schema choices that keep these doors open: stable var identity, verbat
 ## 11. Open questions
 
 - **O1.** Usages as entities versus plain edges (see §6).
-- **O2. Store choice.** The index is fully derived and rebuildable in seconds. Is in-memory DataScript inside the daemon (built into bb, no pod, snapshot to disk for fast restart) enough for stage 1? Datalevin brings durability, full-text search and history, which matter in stage 2. Its bb pod has historically lagged JVM releases (v1 pinned 0.9.27 for pod compatibility), so the current pod status needs checking. The current leaning is to put DataScript behind a small store protocol and switch to Datalevin when stage 2 needs it.
+- **O2. Datalevin deployment.** Server (A) or daemon-embedded pod (B), see §6.2. This depends on: whether the current pod can connect to a `dtlv://` server, whether `dtlv serv` can bind to 127.0.0.1 only, and how the pod handles concurrent requests. Datalevin doesn't keep transaction history or as-of views as far as we know, which is why versions are modeled explicitly in §6.1 (verify this).
 - **O3. clj-kondo invocation.** Use the pod (`pod.borkdude.clj-kondo`) or shell out to the binary with EDN output? This affects incremental speed and the use of the cache.
 - **O4. Dependencies.** Analyze dependency jars (clj-kondo `--dependencies` with cache) to cut `:unknown/external`, or keep a curated seed table? Possibly both.
 - **O5. `.cljc` and ClojureScript.** Per-`:lang` var entities, or one entity with per-lang attributes?

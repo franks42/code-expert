@@ -21,7 +21,15 @@
 
 ## Stage 0: spikes (each ≤ ½ day; report results, don't polish)
 
-**S0.1 Datalevin pod status.** Which Datalevin version loads as a bb pod today (`pods/load-pod 'huahaiy/datalevin "<ver>"`, and loading a local `dtlv` binary with `(pods/load-pod "dtlv")`)? v1 pinned 0.9.27. Record the newest working version, whether full-text search works through the pod, and transact/query timings for about 50k datoms. Also time DataScript (built into bb) on the same data, including snapshotting to disk and reloading (transit or nippy-free EDN). This answers design O2.
+**S0.1 Datalevin setup and concurrency.** v1 pinned pod 0.9.27; Datalevin itself is at 0.10.x and pod releases have lagged. Find out:
+- the newest version that loads as a bb pod (registry `'huahaiy/datalevin "<ver>"`, or a local `dtlv` binary with `(pods/load-pod "dtlv")`), and whether full-text search works through it
+- whether `dtlv serv` can bind to **127.0.0.1 only** (if it can't, report it; don't expose it on 0.0.0.0)
+- whether the pod can `get-conn` a `dtlv://user:pass@localhost/db` URI against a local server, and whether RBAC view-only users can query but not transact
+- two or three concurrent reader processes plus one writer against the server: correctness and latency. And with the embedded pod in one daemon: does the pod serialize requests?
+- transact/query timings at about 50k and about 500k datoms (several snapshots' worth)
+- whether `with-transaction` works through the pod against a server (needed for the optimistic-concurrency check in design §6.2)
+
+This answers design O2 (server A vs daemon-embedded B).
 
 **S0.2 clj-kondo analysis inventory.** Run analysis with everything enabled on the three test repos, using both the pod and the binary with `--config '{:analysis {...all...} :output {:format :edn}}'`. Record:
 - which keys are present (`:var-definitions`, `:var-usages`, `:namespace-definitions`, `:namespace-usages`, `:locals`, `:local-usages`, `:protocol-impls`, `:java-class-usages`, `:instance-invocations`, `:keywords`, …) and their fields, especially `:from-var`, `:arity`, `:defmethod`, `:lang`, and how non-call references look compared with calls
@@ -43,10 +51,10 @@ Save one trimmed sample of the EDN output per key in `docs/design/samples/`.
 
 | M | Deliverable | Acceptance |
 |---|---|---|
-| M1 | Indexer: clj-kondo + edamame → normalized facts → store (behind a small store protocol so DataScript and Datalevin can be swapped) | full index of the 3 repos without errors; spot-check 10 vars |
+| M1 | Indexer: clj-kondo + edamame → normalized facts → store (Datalevin; content-addressed file versions keyed by git blob SHA + snapshots, per design §6.1) | full index of the 3 repos without errors; spot-check 10 vars |
 | M2 | Query core + CLI: `def`, `source`, `callers`, `callees`, `ns`, `ns-deps`, `find`, `q` | S1 accuracy check against clojure-lsp references on 50 random vars |
 | M3 | Effects: local effects, propagation, witnesses, `effects.edn` overrides, `effects` + `impact` commands | S4 labeled set (Frank labels about 100 vars; build a small labeling helper that prints var + source + inferred effects) |
-| M4 | Daemon + file watching + per-file re-index (retract by file, re-assert, recompute effects) | S2 ≤ 1 s; survives branch switches (many files changing at once) |
+| M4 | Daemon + file watching (worktree snapshot) + `index-commit <sha>` for commit snapshots + `diff <snap-a> <snap-b>` query + + per-file re-index (retract by file, re-assert, recompute effects) | S2 ≤ 1 s; survives branch switches (many files changing at once) |
 | M5 | MCP adapter (stdio) + CLAUDE.md snippet telling agents when to use the tools | the tools work from Claude Code; output size limits respected |
 | M6 | A/B evaluation (S5, S6) on the approved task set | a results table in `v2-notes.md`; go/kill recommendation against design §9 |
 
