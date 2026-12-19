@@ -1,6 +1,6 @@
 # code-expert v2: a queryable code graph for Clojure, with effect (purity) propagation
 
-**Status:** Draft for review, v0.3 (2026-12-19). v0.3: dependencies as immutable library snapshots indexed on demand; one bb daemon owns the database (the 2025 architecture). v0.2: Datalevin only (DataScript isn't available in stock bb), multi-version snapshots, concurrency model.
+**Status:** Draft for review, v0.4 (2026-12-19). v0.4: uncommitted work as live worktree snapshots and tree-SHA checkpoints; database-access options compared (pod, bb FFI, JVM daemon). v0.3: dependencies as immutable library snapshots indexed on demand; one bb daemon owns the database (the 2025 architecture). v0.2: Datalevin only (DataScript isn't available in stock bb), multi-version snapshots, concurrency model.
 **Author:** Frank Siebenlist, drafted with Claude
 **Audience:** the author, Claude Code (the implementer), and other LLMs asked for a second opinion. This document is meant to stand on its own. Reviewers: see §12 for what kind of feedback is wanted.
 
@@ -105,6 +105,13 @@ Git already gives every file content a hash (the blob SHA), and that's the dedup
 - **Snapshot** (`:snap/repo`, `:snap/id` = commit SHA or `worktree:<path>`, `:snap/kind` `:commit` | `:worktree`, `:snap/parent`, `:snap/indexed-at`). It has entries `{path → file version}`.
 - **Snapshot-level derived facts** depend on the whole graph, mainly the propagated effects and the resolved cross-file call edges. They're stored per snapshot, or computed on demand and cached for HEAD plus pinned snapshots.
 - **Commit snapshots are immutable once written.** Only `:worktree` snapshots change, and each has exactly one owner (the indexer watching that worktree).
+
+**Code under active development needs no commit or push.** Git can address uncommitted content:
+- Every saved file gets its blob SHA from `git hash-object`, so file versions stay immutable even while being edited. A new save produces a new file version; the old one is kept until GC.
+- **Live worktree snapshot:** one mutable pointer per worktree (path → file version), updated by the watcher on each save. Only the changed paths' entries change. Its snapshot-level derived facts (propagated effects) are recomputed on change, which takes milliseconds, and overwritten. This is safe because the worktree's indexer is its only writer.
+- **Checkpoints:** an immutable snapshot of the current working state, keyed by a tree SHA computed without committing (`git add -A` into a temporary index via `GIT_INDEX_FILE`, then `git write-tree`; this includes untracked, non-ignored files). It's created on demand: at the start of an agent task, before and after an edit, when tests go green. This gives "what changed since the checkpoint" queries without touching git history. Checkpoints are pruned aggressively (keep the last N per worktree, or by age).
+- **Commits** are immutable by commit SHA whether pushed or not. Pushing only matters for sharing across machines.
+- **Local dependencies under development** (`:local/root`, e.g. signet → nacljc) are *not* library snapshots. They resolve to that repo's live worktree snapshot (or a checkpoint of it), so a project sees its sibling's current state. Immutable library snapshots are only for Maven-coordinate and git-SHA dependencies.
 - **Retention:** keep tagged releases, `main`'s last N commits and live worktrees. Garbage-collect file versions that no snapshot references anymore.
 - **Caveat:** clj-kondo resolves a file partly from knowledge of other namespaces (for example `:refer :all`, arity checks across namespaces). Facts that need that context are snapshot-level, not file-version-level. Spike S0.2 should list which ones these are.
 
@@ -123,11 +130,13 @@ LMDB (and therefore Datalevin) serializes writes: one write transaction at a tim
 - **Agents never write the graph directly in stage 1.** They change files and commits, and the indexer derives the facts. Two agents can't produce conflicting graph writes, because they don't produce graph writes at all.
 - **Writers:** one indexer process per repo owns all writes. It updates the worktree snapshot(s) it watches and adds commit snapshots.
 - **Readers:** any number of agents, through the CLI/MCP (and the read-only `q` escape hatch).
-- **Deployment: one bb daemon owns the database.** This is the 2025 architecture (`scittle-nrepl-bb-dl-db`): a long-running bb process loads the Datalevin pod (a separate native process, spoken to over stdin/stdout) and holds the only connection. Every agent, CLI call and MCP request goes through the daemon. The daemon:
-  - serializes writes in one queue and runs on-demand dependency indexing jobs, de-duplicating them so two agents asking for the same library at the same moment trigger one analysis
-  - enforces read-only for agents in its API (no write operations exposed in stage 1)
-  - listens on a **Unix domain socket** (access controlled by file permissions, no port) and/or 127.0.0.1. The MCP adapter is a thin stdio shim to it.
-  - Open risk: whether the pod handles concurrent requests or serializes them. If reads become a bottleneck, the fallback is `dtlv serv` on 127.0.0.1, with the daemon as the only `alter` user and agents as `view` users through RBAC.
+- **Deployment: one daemon owns the database; every client goes through it.** This was the 2025 architecture (`scittle-nrepl-bb-dl-db`). The daemon serializes writes in one queue, runs on-demand dependency indexing jobs (de-duplicated: two agents asking for the same library trigger one analysis), enforces read-only for agents in its API, and listens on a **Unix domain socket** (file-permission access control, no port) and/or 127.0.0.1. The CLI is a thin bb client; the MCP adapter is a thin stdio shim.
+- **How the daemon reaches Datalevin. Spike S0.1 measures this rather than guessing:**
+  - **(1) bb daemon + Datalevin pod.** Proven in 2025. Costs: every call is serialized over the pod's stdin/stdout, so chatty access patterns (many small queries, entity navigation) pay per round trip; the pod exposes only a subset of the API; transaction and query functions must be `inter-fn`/`defpodfn`; entities come back as copies, not lazy entities. Mitigation: push work into single Datalog queries and `pull` patterns, and do graph work (effect propagation) in the daemon on bulk-loaded edges.
+  - **(2) bb FFI.** bb's FFI was merged in Aug 2026 and wasn't available in 2025. But Datalevin's Datalog engine and its storage encoding are Clojure/JVM code. Only the storage layer is native (`dlmdb`, an LMDB fork, plus `usearch`, used through JavaCPP/JNI). The Python binding goes through a JVM bridge for the same reason. So FFI from bb would only reach raw key-value storage, and we'd have to reimplement Datalevin's encoding and query engine. **Not viable for Datalevin.** FFI does make SQLite or DuckDB (both have bb FFI libraries) usable in-process, with recursive SQL for graph queries, but that gives up Datalog. That's a separate decision, listed as O8.
+  - **(3) JVM daemon with Datalevin as a library (in-process).** Full API, no pod subset, no serialization hop, lazy entities, and clj-kondo can run in-process as a library too. JVM startup doesn't matter for a long-running daemon. Clients stay bb (fast start) over the Unix socket. Costs: JVM memory footprint, Java 21 `--add-opens` flags, and the daemon is no longer bb.
+  - **(4) `dtlv serv` on 127.0.0.1, with RBAC** (daemon as the only `alter` user, agents as `view`). Full API on the server side, but a network hop plus client-side caching. A fallback only.
+  - Current leaning: **(3) if S0.1 shows the pod's round-trip cost or missing API matters for the real query mix; otherwise (1).** The 2025 slowness came largely from the hop chain (browser → WebSocket → nREPL eval of code strings → bb → pod). Even with the pod, our path is two hops (CLI → daemon → pod); with (3) it's one.
   - **Not:** several independent processes opening the same database files in embedded mode. LMDB itself allows multi-process access, but Datalevin keeps per-connection state in process memory (caches, entity-id counters), and two writing processes could step on each other. Until the Datalevin docs or a test say otherwise, treat this as unsafe.
 - **Stage 2 writes by agents** (form edits, effect overrides, notes) use **optimistic concurrency**. Each write carries the content hash of the version it was based on. Inside `with-transaction`, the writer re-reads the current hash and aborts if it changed, and the agent then re-reads and retries. LMDB's single writer rules out corruption; this rules out lost updates.
 
@@ -240,11 +249,12 @@ Stage 1's schema choices that keep these doors open: stable var identity, verbat
 ## 11. Open questions
 
 - **O1.** Usages as entities versus plain edges (see §6).
-- **O2. Datalevin deployment.** Leaning: the daemon owns the pod (§6.2). This needs re-checking if the pod serializes requests badly; the fallback is `dtlv serv` (needs a 127.0.0.1 bind and the pod or another client able to connect to `dtlv://`). Datalevin doesn't keep transaction history or as-of views as far as we know, which is why versions are modeled explicitly in §6.1 (verify this).
+- **O2. How the daemon reaches Datalevin:** pod (1) vs JVM in-process (3), decided by S0.1 measurements (§6.2). Datalevin doesn't keep transaction history or as-of views as far as we know, which is why versions are modeled explicitly in §6.1 (verify this).
 - **O3. clj-kondo invocation.** Use the pod (`pod.borkdude.clj-kondo`) or shell out to the binary with EDN output? This affects incremental speed and the use of the cache.
 - **O4. Dependencies.** Analyze dependency jars (clj-kondo `--dependencies` with cache) to cut `:unknown/external`, or keep a curated seed table? Possibly both.
 - **O5. `.cljc` and ClojureScript.** Per-`:lang` var entities, or one entity with per-lang attributes?
 - **O6. Pure-function auto-eval.** Should agents be allowed to evaluate `:pure` functions without approval? That depends on S4 results and on the effect lattice being right.
+- **O8. Datalog vs SQL.** bb FFI makes SQLite/DuckDB usable in-process from a bb daemon. Is Datalog (rules, recursive queries, schema-free facts) worth the pod or JVM cost compared with recursive SQL CTEs? The current answer is yes (Datalog fits the fact model and the author's stack), but a reviewer could argue otherwise.
 - **O7. Recursive queries.** Use Datalog recursive rules for transitive callers, or precompute closures in Clojure? Datalog rules are more elegant; Clojure is more predictable for performance.
 
 ## 12. Instructions for reviewers (other LLMs)

@@ -21,7 +21,7 @@
 
 ## Stage 0: spikes (each ≤ ½ day; report results, don't polish)
 
-**S0.1 Datalevin setup and concurrency.** v1 pinned pod 0.9.27 (the 2025 server used 0.9.22). Datalevin 1.2.x was reportedly out by Nov 2026, and pod releases have lagged. Find out:
+**S0.1 Datalevin setup and concurrency.** v1 pinned pod 0.9.27 (the 2025 server used 0.9.22). Current Datalevin version is unclear (PyPI shows 0.10.18; a Nov 2026 digest mentioned 1.2.2): check, and note which version the pod supports. Pod releases have lagged. Find out:
 - the newest version that loads as a bb pod (registry `'huahaiy/datalevin "<ver>"`, or a local `dtlv` binary with `(pods/load-pod "dtlv")`), and whether full-text search works through it
 - whether `dtlv serv` can bind to **127.0.0.1 only** (if it can't, report it; don't expose it on 0.0.0.0)
 - whether the pod can `get-conn` a `dtlv://user:pass@localhost/db` URI against a local server, and whether RBAC view-only users can query but not transact
@@ -29,7 +29,13 @@
 - transact/query timings at about 50k and about 500k datoms (several snapshots' worth)
 - whether `with-transaction` works through the pod against a server (needed for the optimistic-concurrency check in design §6.2)
 
-Priority: confirm the daemon-owns-the-pod setup (design §6.2): pod request concurrency, latency under 3 parallel CLI clients, and a Unix-socket transport from bb. `dtlv serv` is only the fallback.
+Priority: decide pod (option 1) vs JVM in-process (option 3), design §6.2:
+- Build the same tiny daemon twice (bb + pod, and JVM Clojure + Datalevin library), both serving over a Unix socket to a bb CLI client.
+- Load the same data (v1's indexed `bb-mcp-server` or a synthetic graph of about 20k vars and 100k usages).
+- Measure p50/p95 latency for: `callers` depth 1 and depth 3, `def` with source, a `pull` of 50 vars, bulk-loading all edges for propagation, and a 10k-datom transaction. Also measure with 3 parallel clients.
+- List every Datalevin function the design needs (full-text search, `with-transaction`, `pull`, recursive rules, aggregates, `datoms`/index ranges, transaction functions) and mark which ones the pod lacks or restricts.
+
+`dtlv serv` is only the fallback. Don't build anything on bb FFI for Datalevin (the Datalog engine isn't native; see the design doc).
 
 **S0.2 clj-kondo analysis inventory.** Run analysis with everything enabled on the three test repos, using both the pod and the binary with `--config '{:analysis {...all...} :output {:format :edn}}'`. Record:
 - which keys are present (`:var-definitions`, `:var-usages`, `:namespace-definitions`, `:namespace-usages`, `:locals`, `:local-usages`, `:protocol-impls`, `:java-class-usages`, `:instance-invocations`, `:keywords`, …) and their fields, especially `:from-var`, `:arity`, `:defmethod`, `:lang`, and how non-call references look compared with calls
