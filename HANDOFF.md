@@ -1,3 +1,5 @@
+> **Moved:** this work now lives in [franks42/clj-codegraph](https://github.com/franks42/clj-codegraph). This branch is kept only for history.
+
 # HANDOFF: code-expert v2, stage 0 (spikes) and stage 1 (read-only code graph + effects)
 
 **For:** Claude Code on Frank's laptop

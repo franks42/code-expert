@@ -1,3 +1,5 @@
+> **Moved:** this work now lives in [franks42/clj-codegraph](https://github.com/franks42/clj-codegraph). This branch is kept only for history.
+
 # code-expert v2: a queryable code graph for Clojure, with effect (purity) propagation
 
 **Status:** Draft for review, v0.4 (2026-12-19). v0.4: uncommitted work as live worktree snapshots and tree-SHA checkpoints; database-access options compared (pod, bb FFI, JVM daemon). v0.3: dependencies as immutable library snapshots indexed on demand; one bb daemon owns the database (the 2025 architecture). v0.2: Datalevin only (DataScript isn't available in stock bb), multi-version snapshots, concurrency model.
